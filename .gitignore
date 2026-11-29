@@ -53,3 +53,12 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# --- 本项目补充 ---
+build/
+cmake-build-*/
+.idea/
+.vscode/
+*.bak
+*.uvguix.*
+compile_commands.json
