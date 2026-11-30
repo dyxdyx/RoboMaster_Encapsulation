@@ -14,6 +14,10 @@
  * CubeMX：Middleware -> FreeRTOS，Interface 选 CMSIS_V1。
  * CMake 在 add_subdirectory(bsp) 之前写 set(BSP_USE_FREERTOS ON)。
  * 任务在 MX_FREERTOS_Init 或默认任务里创建。不要自己调用 osKernelStart，CubeMX 的 main 会调用。
+ *
+ * 可选的 CubeMX 配置（不开也能编，只是对应 API 返回“不支持”）：
+ *   FreeRTOS -> Include parameters -> uxTaskGetStackHighWaterMark = Enabled
+ *     打开后 BspThread_stackFree 才能拿到真实水位。
  */
 #ifndef BSP_USE_FREERTOS
 #error "CubeMX 打开 FreeRTOS，接口选 CMSIS_V1，并在 CMake 里 set(BSP_USE_FREERTOS ON)"
@@ -26,6 +30,11 @@
 #include "cmsis_os.h"
 
 #define BSP_WAIT_FOREVER osWaitForever /* 锁、信号量、队列的超时参数。一直等。 */
+
+/* 周期任务的节拍基准。必须由调用方持有（静态或结构体成员），初值填 0 即可。 */
+typedef TickType_t BspTickRef_t;
+
+#define BSP_TICKREF_INIT 0u /* 第一次 BspThread_delayUntil 会自动对齐到当前 tick。 */
 
 typedef struct {
     osMutexId id; /* xSemaphoreCreateMutex 的结果。NULL 表示还没创建成功。互斥锁不能在中断里用。 */
@@ -47,13 +56,43 @@ typedef void (*BspThreadFunc_t)(void *argument);
  * priority 用 osPriorityLow、osPriorityNormal、osPriorityHigh 这些 v1 的枚举。
  * 注意 v1 的枚举值是 -3..+3，内部按 tskIDLE_PRIORITY + (priority - osPriorityIdle) 换算，
  * 和 CubeMX 自己建任务的换算方式一致，所以两边的优先级可以直接比大小。
+ * 优先级非法（osPriorityError 或超出 -3..+3）时直接返回 NULL：这是配置错误，
+ * 不接受“落到中间档继续跑”，否则控制任务和普通任务撞优先级，现象很难查。
  * 返回线程句柄。失败时返回 NULL。
  * 任务里的死循环要有 BspDelay_ms 或队列阻塞，否则低优先级任务得不到时间。
  */
 osThreadId BspThread_create(BspThreadFunc_t entry, void *argument, const char *name,
                             uint32_t stack_bytes, osPriority priority);
 
-/* 创建互斥锁。返回 0 成功，-1 失败。 */
+/*
+ * 周期节拍：让任务以固定 period_ms 为周期醒来（1kHz 控制环用这个，不要用 BspDelay_ms）。
+ *
+ * ref 必须由调用方持有，第一次调用时 ref == 0 会自动对齐当前 tick。
+ * 内部优先用 vTaskDelayUntil；工程没开 INCLUDE_vTaskDelayUntil 时退化成
+ * “算目标 tick 再 vTaskDelay”，精度同样是 1 个 tick。
+ * 已经超期（上一轮算太久）时不补睡，直接对齐到当前时刻，避免连续补帧把控制环打爆。
+ * 返回 0 成功，-1 参数错。
+ */
+int BspThread_delayUntil(BspTickRef_t *ref, uint32_t period_ms);
+
+/*
+ * 当前任务栈的历史最低剩余（字节）。
+ * 需要 CubeMX 打开 uxTaskGetStackHighWaterMark；没打开时返回 0xFFFFFFFF。
+ * 在任务里调用，测的就是调用者自己。
+ */
+uint32_t BspThread_stackFree(void);
+
+/* 内核堆剩余字节（heap_4 的 xPortGetFreeHeapSize）。 */
+uint32_t BspKernel_heapFree(void);
+
+/* 内核堆历史最低剩余字节（xPortGetMinimumEverFreeHeapSize，只有 heap_4/heap_5 有）。 */
+uint32_t BspKernel_heapMinFree(void);
+
+/* 内核 tick 计数与频率。算超时、做时间戳用。 */
+uint32_t BspKernel_ticks(void);
+uint32_t BspKernel_tickHz(void);
+
+/* 创建互斥锁。返回 0 成功，-1 失败或已经初始化过（重复 init 不会泄漏内核对象）。 */
 int BspMutex_init(BspMutex_t *self);
 
 /* 获取互斥锁。timeout_ms 可以用 BSP_WAIT_FOREVER。返回 0 成功，-3 超时，-1 其它失败。 */

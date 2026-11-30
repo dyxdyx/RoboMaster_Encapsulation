@@ -21,15 +21,18 @@
 static UBaseType_t bsp_priority(osPriority priority) {
     UBaseType_t value;
 
-    if (priority == osPriorityError) {
-        return (UBaseType_t)(configMAX_PRIORITIES / 2); /* 非法值落到中间档，别掉到 idle */
-    }
-
     value = (UBaseType_t)((int)priority - (int)osPriorityIdle);
     if (value > (UBaseType_t)(configMAX_PRIORITIES - 1)) {
         value = (UBaseType_t)(configMAX_PRIORITIES - 1);
     }
     return value;
+}
+
+/* 优先级合法性：挡住 osPriorityError(0x84) 和负数越界，别让配置错误静默变成“中间档”。 */
+static int bsp_priority_valid(osPriority priority) {
+    int raw = (int)priority;
+
+    return (raw >= (int)osPriorityIdle && raw <= (int)osPriorityRealtime) ? 1 : 0;
 }
 
 /* 毫秒换成 tick。BSP_WAIT_FOREVER 给 portMAX_DELAY，不是 0xFFFFFFFF 个 tick。 */
@@ -49,6 +52,9 @@ osThreadId BspThread_create(BspThreadFunc_t entry, void *argument, const char *n
     if (entry == NULL || stack_bytes == 0u) {
         return NULL;
     }
+    if (!bsp_priority_valid(priority)) {
+        return NULL;
+    }
 
     /* FreeRTOS 的栈深单位是 StackType_t（Cortex-M 上是 4 字节），这里把字节换成字数。 */
     words = (stack_bytes + sizeof(StackType_t) - 1u) / sizeof(StackType_t);
@@ -66,9 +72,85 @@ osThreadId BspThread_create(BspThreadFunc_t entry, void *argument, const char *n
     return (created == pdPASS) ? (osThreadId)handle : NULL;
 }
 
-int BspMutex_init(BspMutex_t *self) {
-    if (self == NULL) {
+int BspThread_delayUntil(BspTickRef_t *ref, uint32_t period_ms) {
+    TickType_t period;
+    TickType_t now;
+    TickType_t target;
+    TickType_t wait;
+    int32_t behind;
+
+    if (ref == NULL || period_ms == 0u) {
         return -1;
+    }
+
+    period = pdMS_TO_TICKS(period_ms);
+    if (period == 0u) {
+        period = 1u; /* tick 频率低于 1kHz 时，别退化成忙等 */
+    }
+
+#if defined(INCLUDE_vTaskDelayUntil) && (INCLUDE_vTaskDelayUntil == 1)
+    if (*ref == 0u) {
+        *ref = xTaskGetTickCount();
+    }
+    vTaskDelayUntil(ref, period);
+    (void)now;
+    (void)target;
+    (void)wait;
+    (void)behind;
+#else
+    /*
+     * 工程没开 INCLUDE_vTaskDelayUntil（H7_wheel 默认就是 0），
+     * 自己算目标 tick 再 vTaskDelay。精度同样是 1 tick。
+     */
+    now = xTaskGetTickCount();
+    if (*ref == 0u) {
+        *ref = now;
+    }
+
+    target = *ref + period;
+    /* 用有符号差判断是否还没到点，tick 溢出时会自然回绕。 */
+    behind = (int32_t)(target - now);
+
+    if (behind > 0) {
+        wait = (TickType_t)behind;
+        vTaskDelay(wait);
+        *ref = target;
+    } else {
+        /* 已经超期：不补睡，直接对齐当前时刻，避免连续补帧把控制环打爆。 */
+        *ref = now;
+    }
+#endif
+
+    return 0;
+}
+
+uint32_t BspThread_stackFree(void) {
+#if defined(INCLUDE_uxTaskGetStackHighWaterMark) && (INCLUDE_uxTaskGetStackHighWaterMark == 1)
+    return (uint32_t)uxTaskGetStackHighWaterMark(NULL) * (uint32_t)sizeof(StackType_t);
+#else
+    return 0xFFFFFFFFu;
+#endif
+}
+
+uint32_t BspKernel_heapFree(void) {
+    return (uint32_t)xPortGetFreeHeapSize();
+}
+
+uint32_t BspKernel_heapMinFree(void) {
+    return (uint32_t)xPortGetMinimumEverFreeHeapSize();
+}
+
+uint32_t BspKernel_ticks(void) {
+    return (uint32_t)xTaskGetTickCount();
+}
+
+uint32_t BspKernel_tickHz(void) {
+    return (uint32_t)configTICK_RATE_HZ;
+}
+
+int BspMutex_init(BspMutex_t *self) {
+    if (self == NULL || self->id != NULL) {
+        return -1; /* 重复 init 直接拒绝，避免泄漏一个内核对象 */
     }
 
     self->id = (osMutexId)xSemaphoreCreateMutex();
@@ -93,7 +175,7 @@ int BspMutex_unlock(BspMutex_t *self) {
 }
 
 int BspSem_init(BspSem_t *self, uint32_t max_count, uint32_t initial) {
-    if (self == NULL || max_count == 0u || initial > max_count) {
+    if (self == NULL || self->id != NULL || max_count == 0u || initial > max_count) {
         return -1;
     }
 
@@ -106,7 +188,6 @@ int BspSem_init(BspSem_t *self, uint32_t max_count, uint32_t initial) {
      * 这里明确失败，不要退化成二值信号量——那会让上层以为计数是对的。
      * CubeMX：FreeRTOS -> Config parameters -> USE_COUNTING_SEMAPHORES。
      */
-    (void)initial;
     return -1;
 #endif
 }
@@ -142,7 +223,7 @@ int BspSem_releaseIsr(BspSem_t *self) {
 }
 
 int BspQueue_init(BspQueue_t *self, uint32_t item_size, uint32_t capacity) {
-    if (self == NULL || item_size == 0u || capacity == 0u) {
+    if (self == NULL || self->id != NULL || item_size == 0u || capacity == 0u) {
         return -1;
     }
 

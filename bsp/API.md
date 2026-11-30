@@ -326,20 +326,18 @@ BspSpi_transact(&spi, tx, rx, 2);
 
 ## RTOS
 
-头文件 `bsp_rtos.h`。这是 CMSIS-RTOS v2 的封装，不是另一套内核。
+头文件 `bsp_rtos.h`。这是 RTOS 的薄封装：主线是 CMSIS-RTOS **v1**（`cmsis_os.h` + FreeRTOS 原生 API），v2 原件在 `back/bsp_rtos_v2.*`。对外函数签名两代一致，换工程只换实现文件。
 
-任务在 `MX_FREERTOS_Init` 或默认任务里创建。不要自己调用 `osKernelStart()`。`stack_bytes` 的单位是字节。超时可以用 `BSP_WAIT_FOREVER`。互斥锁不能在中断里用。队列里存的是一份拷贝。
+任务在 `MX_FREERTOS_Init` 或默认任务里创建。不要自己调用 `osKernelStart()`。`stack_bytes` 的单位是字节。超时可以用 `BSP_WAIT_FOREVER`。互斥锁不能在中断里用。队列里存的是一份拷贝。优先级只有 `-3..+3` 七档，非法值直接失败（不降级）。
 
 ```c
-osThreadId_t BspThread_create(entry, arg, "ctrl", 2048, osPriorityHigh);
-
 BspMutex_t lock;
 BspMutex_init(&lock);
 BspMutex_lock(&lock, BSP_WAIT_FOREVER);
 BspMutex_unlock(&lock);
 
 BspSem_t sem;
-BspSem_init(&sem, 1, 0);
+BspSem_init(&sem, 1, 0);          /* 需要 configUSE_COUNTING_SEMAPHORES = 1 */
 BspSem_acquire(&sem, 10);
 BspSem_release(&sem);
 BspSem_releaseIsr(&sem);
@@ -351,4 +349,35 @@ BspQueue_putIsr(&queue, &item);
 BspQueue_get(&queue, &item, BSP_WAIT_FOREVER);
 ```
 
-`BspThread_create` 失败返回 `NULL`。其余函数返回 `0` 成功，`-3` 超时，`-2` 资源不可用，`-1` 其它失败。`BspQueue_putIsr` 和 `BspSem_releaseIsr` 不等待。
+### 周期任务（1kHz 控制环用这个）
+
+```c
+static BspTickRef_t s_tick = BSP_TICKREF_INIT;   /* 初值 0，首次调用自动对齐 */
+
+static void ControlTask(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        /* 读传感器、算 LQR/VMC、写电机 */
+        BspThread_delayUntil(&s_tick, 1);        /* 1 ms 固定周期 */
+    }
+}
+
+osThreadId id = BspThread_create(ControlTask, NULL, "ctrl", 2048, osPriorityHigh);
+```
+
+`BspThread_delayUntil` = 固定周期；`BspDelay_ms` = 相对延迟，会累积漂移。控制环不要用后者。周期内部优先走 `vTaskDelayUntil`；工程没开 `INCLUDE_vTaskDelayUntil` 时自动退化成“算目标 tick + vTaskDelay”，精度同为 1 tick。超期（上一轮算太久）时不补睡，直接对齐当前时刻。
+
+### 可观测性
+
+```c
+uint32_t free_bytes = BspThread_stackFree();   /* 当前任务栈历史最低剩余；未开统计时返回 0xFFFFFFFF */
+uint32_t heap_free  = BspKernel_heapFree();
+uint32_t heap_min   = BspKernel_heapMinFree();
+uint32_t now_ticks  = BspKernel_ticks();
+uint32_t tick_hz    = BspKernel_tickHz();
+```
+
+`BspThread_stackFree` 需要 CubeMX 打开 `FreeRTOS -> Include parameters -> uxTaskGetStackHighWaterMark`。`BspKernel_heapMinFree` 需要 heap_4/heap_5（CubeMX 默认 heap_4）。
+
+`BspThread_create` 失败返回 `NULL`。其余函数返回 `0` 成功，`-3` 超时，`-2` 资源不可用，`-1` 其它失败。`BspQueue_putIsr` 和 `BspSem_releaseIsr` 不等待。`BspMutex_init`/`BspSem_init`/`BspQueue_init` 对已初始化的对象返回 `-1`，不会重复创建内核对象。
