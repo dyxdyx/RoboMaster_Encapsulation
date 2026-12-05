@@ -29,6 +29,15 @@ typedef struct {
     uint8_t tx_dma[BSP_UART_DMA_CHUNK] __attribute__((aligned(4))); /* DMA 要的连续内存，从环里拷到这里再发。 */
     BspUartRxFn rx_callback;     /* 收包回调。可以是 NULL，那样收到的数据会被丢掉。 */
     void *rx_context;            /* 原样传给 rx_callback。 */
+
+    /* ── 运行期计数（库内部维护，只读诊断用）──
+     *   rx_cnt 在涨           → 数据在正常进来
+     *   rx_cnt 不涨           → 线上没有数据，或对端没在发
+     *   arm_fail_cnt 在涨     → DMA 起不来（查 DMA 配置/缓冲地址/时钟）
+     *   err_cnt 在涨          → 有溢出/帧错误，库已自动恢复，不需额外处理 */
+    volatile uint32_t rx_cnt;       /* 成功交给 rx_callback 的包数 */
+    volatile uint32_t arm_fail_cnt; /* 启动接收连续失败两次的次数，正常恒为 0 */
+    volatile uint32_t err_cnt;      /* 进入 BspUart_onError 的次数 */
 } BspUart_t;
 
 /*

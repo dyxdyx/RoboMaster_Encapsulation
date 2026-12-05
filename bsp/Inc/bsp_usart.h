@@ -28,6 +28,17 @@ typedef struct {
     volatile uint8_t tx_busy;  /* 1 表示上一帧还在发送。 */
     UsartRxFn rx;              /* 空闲后调用。NULL 则这帧丢掉。 */
     void *context;             /* 原样传给 rx。 */
+
+    /* ── 运行期计数（库内部维护，只读诊断用）──
+     * 出问题时先看这四个数，能直接区分"没数据"和"没搬运"：
+     *   rx_cnt        在涨、arm_fail_cnt=0  → 链路健康
+     *   rx_cnt        不涨、arm_fail_cnt 不涨 → 线上没有数据（查硬件/对端）
+     *   arm_fail_cnt  在涨                   → DMA 起不来（查时钟/DMA 配置/缓冲地址）
+     *   err_cnt       在涨                   → 有溢出/帧错误，但库会自动恢复，不必处理 */
+    volatile uint32_t rx_cnt;       /* 成功交给 rx 回调的帧数 */
+    volatile uint32_t arm_fail_cnt; /* 启动 DMA 连续失败两次的次数，正常恒为 0 */
+    volatile uint32_t err_cnt;      /* 进入 Usart_onError 的次数 */
+    volatile uint32_t drop_cnt;     /* 长度异常被丢弃的帧数 */
 } Usart_t;
 
 /* 登记、打开空闲中断、启动 DMA。缓冲要能装下最长的一帧。返回 0 成功。 */
@@ -48,8 +59,16 @@ void Usart_onIdle(UART_HandleTypeDef *huart);
 /* 在 HAL_UART_TxCpltCallback 里调用。 */
 void Usart_onTxCplt(UART_HandleTypeDef *huart);
 
-/* 在 HAL_UART_ErrorCallback 里调用。重新打开接收。 */
+/* 在 HAL_UART_ErrorCallback 里调用。排空残留、复位状态、重新打开接收。 */
 void Usart_onError(UART_HandleTypeDef *huart);
+
+/*
+ * 强制重新启动接收 —— 工程侧看门狗用。
+ * 任何时候调用都能把接收拉回正常（内部会中止、排空、复位状态再启动），
+ * 不依赖"当前状态是否干净"。返回 0 表示已重新打开。
+ * 典型用法：主循环发现"很久没收到帧"时调用一次，做保底恢复。
+ */
+int Usart_rearm(UART_HandleTypeDef *huart);
 
 #endif
 

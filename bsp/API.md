@@ -183,7 +183,17 @@ BspUart_send(&uart1, bytes, len);
 在 `HAL_UART_TxCpltCallback` 里调用。还有数据就继续 DMA。
 
 `BspUart_onError(huart)`  
-在 `HAL_UART_ErrorCallback` 里调用。丢掉半包，重新启动接收。
+在 `HAL_UART_ErrorCallback` 里调用。清 PE/FE/NE/ORE 标志、排空 RX FIFO、丢掉半包后立即重启接收。只清标志而不排空的话，残留字节会在重启后被当成下一帧的开头，导致持续错位。
+
+`uart_arm_rx` 在启动前会先把 `RxState` 拉回 READY；启动失败时硬复位 UART/DMA 状态并重试一次，仍失败才计数并放弃——不再是"状态不对就静默返回 0"。
+
+三个计数字段（`volatile`，可直接在调试器 Watch 里看）：
+
+| 字段 | 含义 | 判读 |
+|---|---|---|
+| `rx_cnt` | 成功交给回调的包数 | 在涨 = 数据在进来 |
+| `arm_fail_cnt` | 启动接收连续失败两次的次数 | 正常恒为 0；在涨 = DMA 起不来 |
+| `err_cnt` | 进入 `BspUart_onError` 的次数 | 少量正常（已自愈），暴涨查波特率/接线 |
 
 最多登记 `BSP_UART_MAX`（6）路。每次 DMA 发送最多 `BSP_UART_DMA_CHUNK`（128）字节，更长的数据会分几次发完。
 
@@ -222,6 +232,20 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
 ```
 
 `Usart_init` 返回 `0` 成功。`Usart_send` 返回 `HAL_StatusTypeDef`。回调执行期间缓冲有效，返回后会被下一帧覆盖。
+
+`Usart_rearm(huart)`  
+中止当前接收、排空 FIFO、复位状态后重新启动，返回 `0` 成功。给工程侧的看门狗用：接收因外部干扰停摆时不必等下一次错误中断，主循环定时调一次即可恢复。它不计 `err_cnt`，因为这是主动恢复而不是错误。
+
+`usart_arm` 的顺序是"确认/修正状态 → 启动 DMA → 成功后才打开 IDLE 中断"。相反的顺序（先开 IDLE 再启动）在启动失败时会让 IDLE 继续用冻结的 DMA 计数报出假长度，上层看到的是无穷无尽的"半帧"，且没有任何错误码可查。两次启动都失败时库会关闭 IDLE 中断止损，并把次数记入 `arm_fail_cnt`。
+
+四个计数字段：
+
+| 字段 | 含义 | 判读 |
+|---|---|---|
+| `rx_cnt` | 成功交给回调的帧数 | 在涨 = 帧在进来 |
+| `arm_fail_cnt` | 启动 DMA 连续失败两次的次数 | 正常恒为 0；在涨 = DMA 起不来 |
+| `err_cnt` | 进入 `Usart_onError` 的次数 | 少量正常（已自愈） |
+| `drop_cnt` | 长度异常（DMA 剩余计数大于缓冲长度）被丢弃的帧数 | 正常为 0；非 0 说明 DMA 没在跑 |
 
 ## GPIO
 
