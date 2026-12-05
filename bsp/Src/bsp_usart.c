@@ -1,3 +1,14 @@
+/*
+ * bsp_usart.c —— rmbsp 通用 USART 单帧接收机制库
+ *
+ * 与 bsp_uart.c 的区别：这里是最简单的"一帧一停"模式 ——
+ *   IDLE 中断表示一帧结束 → 用 DMA 剩余计数算出帧长 → 回调 → 从缓冲头重新收。
+ * 没有乒乓双缓冲，发送也是一次一帧的阻塞式 DMA/IT（忙时返回 HAL_BUSY）。
+ * 适合帧长固定、帧率不高的设备；本工程 USART10（CH040 陀螺仪，164 字节定长帧）走这里。
+ *
+ * 中断约定：Usart_onIdle 必须在 USARTx_IRQHandler 里、HAL_UART_IRQHandler 之前
+ * 调用（bsp.h 有样例）；错误恢复和发送完成仍走 HAL 回调转接（见 Bsp/bsp_usart.c）。
+ */
 //
 // Created by mobius on 2026/11/26.
 //
@@ -39,19 +50,67 @@ static Usart_t *usart_find(UART_HandleTypeDef *huart) {
     return NULL;
 }
 
-/* 空闲中断加上从缓冲头开始的 DMA 接收。 */
-static int usart_arm(Usart_t *self) {
-    __HAL_UART_ENABLE_IT(self->huart, UART_IT_IDLE); /* 线路空闲表示这一帧结束 */
-    if (HAL_UART_Receive_DMA(self->huart, self->rx_buf, self->rx_size) != HAL_OK) {
-        return -1;
+/* 把 RDR/FIFO 里残留的字节读掉。溢出后不排空，下一帧会从半截开始。 */
+static void usart_drain_rx(UART_HandleTypeDef *huart) {
+    uint32_t guard = 64u; /* FIFO 异常时防止死循环 */
+
+    while (guard-- > 0u && __HAL_UART_GET_FLAG(huart, UART_FLAG_RXNE) != RESET) {
+        (void)READ_REG(huart->Instance->RDR);
     }
-    __HAL_DMA_DISABLE_IT(self->huart->hdmarx, DMA_IT_HT); /* 半传输不代表一帧 */
+}
+
+/*
+ * 把 HAL/DMA 状态强制拉回 READY。
+ * AbortReceive 在多数情况下够用，但它不保证一定把状态机复位干净；
+ * 中断、任务、HAL 错误处理都可能留下中间态，所以这里再兜一层硬复位。
+ */
+static void usart_force_ready(UART_HandleTypeDef *huart) {
+    huart->RxState = HAL_UART_STATE_READY;
+    huart->ErrorCode = HAL_UART_ERROR_NONE;
+    if (huart->hdmarx != NULL) {
+        huart->hdmarx->State = HAL_DMA_STATE_READY;
+        huart->hdmarx->ErrorCode = HAL_DMA_ERROR_NONE;
+        huart->hdmarx->Lock = HAL_UNLOCKED;
+    }
+}
+
+/*
+ * 空闲中断加上从缓冲头开始的 DMA 接收。
+ *
+ * 这里刻意"不信任状态是干净的" —— 这是本库最重要的一条健壮性约定：
+ *   1) 状态不是 READY 就先 Abort，让 HAL 自己把状态机拉回去；
+ *   2) 启动仍失败就物理复位状态、重试一次；
+ *   3) 两次都失败才放弃，并且"关掉 IDLE 中断"。
+ * 第 3 条是关键：DMA 没在跑时如果 IDLE 中断还开着，每一帧都会用冻结的
+ * DMA 计数算出一个假长度，把上层拖进"永远收到半帧"的垃圾循环，且永不报错。
+ * 失败次数记在 arm_fail_cnt，正常应恒为 0。
+ */
+static int usart_arm(Usart_t *self) {
+    UART_HandleTypeDef *huart = self->huart;
+
+    if (huart->RxState != HAL_UART_STATE_READY) {
+        (void)HAL_UART_AbortReceive(huart);
+    }
+
+    if (HAL_UART_Receive_DMA(huart, self->rx_buf, self->rx_size) != HAL_OK) {
+        (void)HAL_UART_AbortReceive(huart);
+        usart_force_ready(huart);
+        if (HAL_UART_Receive_DMA(huart, self->rx_buf, self->rx_size) != HAL_OK) {
+            self->arm_fail_cnt++;
+            __HAL_UART_DISABLE_IT(huart, UART_IT_IDLE); /* 别再制造假空闲中断 */
+            return -1;
+        }
+    }
+
+    __HAL_UART_ENABLE_IT(huart, UART_IT_IDLE); /* 线路空闲表示这一帧结束 */
+    __HAL_DMA_DISABLE_IT(huart->hdmarx, DMA_IT_HT); /* 半传输不代表一帧 */
     return 0;
 }
 
 int Usart_init(Usart_t *self, UART_HandleTypeDef *huart, uint8_t *rx_buf, uint16_t rx_size) {
     UsartRxFn rx;
     void *context;
+
 
     if (self == NULL || huart == NULL || huart->hdmarx == NULL || rx_buf == NULL || rx_size == 0) {
         return -1;
@@ -65,6 +124,10 @@ int Usart_init(Usart_t *self, UART_HandleTypeDef *huart, uint8_t *rx_buf, uint16
     self->tx_busy = 0;
     self->rx = rx;
     self->context = context;
+    self->rx_cnt = 0;
+    self->arm_fail_cnt = 0;
+    self->err_cnt = 0;
+    self->drop_cnt = 0;
 
     if (usart_register(self) != 0) {
         return -1;
@@ -120,12 +183,15 @@ void Usart_onIdle(UART_HandleTypeDef *huart) {
     remain = (uint16_t)__HAL_DMA_GET_COUNTER(huart->hdmarx); /* 还没写入缓冲的字节数 */
     if (remain > self->rx_size) {
         len = 0;
+        self->drop_cnt++; /* 计数比缓冲还大，说明 DMA 没在跑，本帧作废 */
     } else {
         len = (uint16_t)(self->rx_size - remain); /* 本帧实际长度 */
     }
 
     (void)HAL_UART_AbortReceive(huart); /* 停 DMA。先读完计数再停，否则长度不准 */
+    usart_drain_rx(huart); /* 排空残留，避免下一帧从半截开始 */
     if (len > 0 && self->rx != NULL) {
+        self->rx_cnt++;
         self->rx(self->rx_buf, len, self->context); /* 解析必须在重新开 DMA 之前做完 */
     }
     (void)usart_arm(self); /* 下一帧从缓冲第一个字节重新收 */
@@ -146,9 +212,24 @@ void Usart_onError(UART_HandleTypeDef *huart) {
     if (self == NULL) {
         return;
     }
+    self->err_cnt++;
     (void)HAL_UART_AbortReceive(huart);
-    huart->ErrorCode = HAL_UART_ERROR_NONE; /* 溢出之后不清除，下一次 DMA 起不来 */
-    (void)usart_arm(self);
+    __HAL_UART_CLEAR_PEFLAG(huart); /* 清 FE/NE/ORE/PE 标志，否则会反复进错误中断 */
+    usart_drain_rx(huart); /* 排空溢出残留，否则下一次启动立即再溢出 */
+    huart->ErrorCode = HAL_UART_ERROR_NONE;
+    (void)usart_arm(self); /* 错误之后必须立刻重新拉起接收，否则永久停摆 */
+}
+
+int Usart_rearm(UART_HandleTypeDef *huart) {
+    Usart_t *self = usart_find(huart);
+
+    if (self == NULL) {
+        return -1;
+    }
+    (void)HAL_UART_AbortReceive(huart);
+    usart_drain_rx(huart);
+    huart->ErrorCode = HAL_UART_ERROR_NONE;
+    return usart_arm(self);
 }
 
 #endif

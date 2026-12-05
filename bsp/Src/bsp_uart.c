@@ -1,3 +1,25 @@
+/*
+ * bsp_uart.c —— rmbsp 通用 UART 收发机制库（乒乓接收 + 环形发送）
+ *
+ * 【接收】HAL_UARTEx_ReceiveToIdle_DMA + 双缓冲乒乓
+ *   DMA 交替写两半缓冲；收到 IDLE（一帧结束）或写满一半时进回调。
+ *   先重新武装另一半继续收，再把刚收完的一半交给用户 —— 解析期间不丢新数据。
+ *
+ * 【发送】环形缓冲 + DMA 分包续发
+ *   BspUart_send 把数据拷进环立即返回（不阻塞）；TxCplt 回调里自动续发下一包，
+ *   最多 128 字节一包（BSP_UART_DMA_CHUNK），直到环空。
+ *   适合 UI 图传这种连续长数据流。
+ *
+ * 【中断归属】本库不定义 HAL 回调，工程必须转接（见 Bsp/bsp_usart.c）：
+ *   HAL_UARTEx_RxEventCallback → BspUart_onRxEvent（半传输事件被忽略）
+ *   HAL_UART_TxCpltCallback    → BspUart_onTxCplt
+ *   HAL_UART_ErrorCallback     → BspUart_onError
+ *
+ * 【硬件前提（CubeMX 配置）】RX DMA 必须是 Normal 模式 —— CIRCULAR 模式下 HAL
+ * 收满后不停 DMA、RxState 不回 READY，乒乓换向会错位；单帧上限 = 接收缓冲一半。
+ * 本工程 USART3（裁判系统 RX + UI 图传 TX）走这里。
+ */
+
 #include "bsp_uart.h"
 
 #if defined(HAL_UART_MODULE_ENABLED)
@@ -48,20 +70,55 @@ static uint16_t ring_free(uint16_t head, uint16_t tail, uint16_t size) {
     return (uint16_t)(size - 1u - ring_used(head, tail, size));
 }
 
-/* 在当前这半缓冲上重新启动 DMA。半传输中断关掉，回调只表示空闲或这一半收满。 */
+/* 把 RDR/FIFO 里残留的字节读掉。溢出后不排空，下一包会从半截开始。 */
+static void uart_drain_rx(UART_HandleTypeDef *huart) {
+    uint32_t guard = 64u; /* FIFO 异常时防止死循环 */
+
+    while (guard-- > 0u && __HAL_UART_GET_FLAG(huart, UART_FLAG_RXNE) != RESET) {
+        (void)READ_REG(huart->Instance->RDR);
+    }
+}
+
+/* 把 HAL/DMA 状态强制拉回 READY。AbortReceive 不保证一定复位干净，这里兜底。 */
+static void uart_force_ready(UART_HandleTypeDef *huart) {
+    huart->RxState = HAL_UART_STATE_READY;
+    huart->ErrorCode = HAL_UART_ERROR_NONE;
+    if (huart->hdmarx != NULL) {
+        huart->hdmarx->State = HAL_DMA_STATE_READY;
+        huart->hdmarx->ErrorCode = HAL_DMA_ERROR_NONE;
+        huart->hdmarx->Lock = HAL_UNLOCKED;
+    }
+}
+
+/*
+ * 在当前这半缓冲上重新启动 DMA。半传输中断关掉，回调只表示空闲或这一半收满。
+ *
+ * 健壮性约定（与 bsp_usart.c 一致）：不信任"上一次接收已经结束"。
+ * 旧版在这里 `if (RxState != READY) return 0;` —— 失败了却上报成功，
+ * caller 以为已经武装好，实际上 DMA 根本没跑，然后靠 IDLE/半传输永远等不到，
+ * 整条链路静默死掉。现在改为：先 Abort 拉回状态，失败再硬复位重试一次，
+ * 仍失败才计 arm_fail_cnt 并返回 -1。
+ */
 static int uart_arm_rx(BspUart_t *self) {
+    UART_HandleTypeDef *huart = self->huart;
     HAL_StatusTypeDef status;
 
-    if (self->huart->RxState != HAL_UART_STATE_READY) { /* 上一次接收还没结束，不能再启动 */
-        return 0;
+    if (huart->RxState != HAL_UART_STATE_READY) { /* 上一次接收停在半截 */
+        (void)HAL_UART_AbortReceive(huart);
     }
 
-    status = HAL_UARTEx_ReceiveToIdle_DMA(self->huart, self->rx_buf[self->rx_index], self->rx_half); /* 收到空闲或收满 self->rx_half 就回调 */
-    if (status != HAL_OK) {
-        return -1;
+    status = HAL_UARTEx_ReceiveToIdle_DMA(huart, self->rx_buf[self->rx_index], self->rx_half); /* 收到空闲或收满 self->rx_half 就回调 */
+    if (status != HAL_OK) { /* 兜底：硬复位后重试一次 */
+        (void)HAL_UART_AbortReceive(huart);
+        uart_force_ready(huart);
+        status = HAL_UARTEx_ReceiveToIdle_DMA(huart, self->rx_buf[self->rx_index], self->rx_half);
+        if (status != HAL_OK) {
+            self->arm_fail_cnt++;
+            return -1;
+        }
     }
 
-    __HAL_DMA_DISABLE_IT(self->huart->hdmarx, DMA_IT_HT); /* 关掉半传输，避免一包被切成两段 */
+    __HAL_DMA_DISABLE_IT(huart->hdmarx, DMA_IT_HT); /* 关掉半传输，避免一包被切成两段 */
     return 0;
 }
 
@@ -115,6 +172,9 @@ int BspUart_init(BspUart_t *self, UART_HandleTypeDef *huart,
     self->tx_busy = 0;
     self->rx_callback = rx_callback;
     self->rx_context = rx_context;
+    self->rx_cnt = 0;
+    self->arm_fail_cnt = 0;
+    self->err_cnt = 0;
 
     if (uart_register(self) != 0) { /* 登记表满了 */
         return -1;
@@ -172,6 +232,7 @@ void BspUart_onRxEvent(UART_HandleTypeDef *huart, uint16_t size) {
     (void)uart_arm_rx(self); /* 先重新武装，再把旧的一半交给用户 */
 
     if (size > 0 && self->rx_callback != NULL) {
+        self->rx_cnt++;
         self->rx_callback(self->rx_buf[done], size, self->rx_context); /* 回调返回后这一半会被下一次接收覆盖 */
     }
 }
@@ -198,10 +259,13 @@ void BspUart_onError(UART_HandleTypeDef *huart) {
         return;
     }
 
+    self->err_cnt++;
     huart->ErrorCode = HAL_UART_ERROR_NONE; /* 清掉溢出、帧错误等标志，否则下一次启动可能失败 */
     if (huart->RxState != HAL_UART_STATE_READY) { /* 接收停在半截 */
         (void)HAL_UART_AbortReceive(huart); /* 停掉 DMA，把状态拉回 READY */
     }
+    __HAL_UART_CLEAR_PEFLAG(huart); /* 清 FE/NE/ORE/PE 标志，否则会反复进错误中断 */
+    uart_drain_rx(huart); /* 排空溢出残留，否则下一次启动立即再溢出 */
     (void)uart_arm_rx(self); /* 用当前这一半重新开始收，半包丢掉 */
 }
 
