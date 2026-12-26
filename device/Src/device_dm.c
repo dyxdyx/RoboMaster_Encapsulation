@@ -50,7 +50,7 @@ static int dm_send_special(DevDm_t *self, uint8_t code) {
 
     data[7] = code;
     self->tx_count++;
-    result = BspFdcan_sendStd(self->bus, self->motor.motor_id, data, 8u);
+    result = BspFdcan_sendStd(self->bus, self->tx_id, data, 8u);
     if (result != 0) {
         self->tx_fail++;
     }
@@ -58,9 +58,13 @@ static int dm_send_special(DevDm_t *self, uint8_t code) {
 }
 
 int DevDm_init(DevDm_t *self, BspFdcan_t *bus, uint8_t motor_id) {
+    return DevDm_initEx(self, bus, motor_id, motor_id, DEV_DM_J8009);
+}
+
+int DevDm_initEx(DevDm_t *self, BspFdcan_t *bus, uint8_t tx_id, uint8_t rx_id, DevDmModel_t model) {
     uint32_t i;
 
-    if (self == NULL || bus == NULL || motor_id == 0u) {
+    if (self == NULL || bus == NULL || tx_id == 0u || rx_id == 0u) {
         return -1;
     }
 
@@ -70,10 +74,18 @@ int DevDm_init(DevDm_t *self, BspFdcan_t *bus, uint8_t motor_id) {
 
     self->bus = bus;
     self->timeout_ms = DEV_DM_TIMEOUT_MS;
-    self->motor.motor_id = motor_id;
+    self->tx_id = tx_id;
+    self->rx_id = rx_id;
+    self->motor.motor_id = rx_id;
+    if (model == DEV_DM_4310) {
+        self->t_min = DEV_DM_4310_T_MIN;
+        self->t_max = DEV_DM_4310_T_MAX;
+    } else {
+        self->t_min = DEV_DM_T_MIN;
+        self->t_max = DEV_DM_T_MAX;
+    }
 
-    /* DM 的反馈就是自己这个 ID，所以订阅 ID 与发送 ID 相同。 */
-    if (BspFdcan_subscribe(bus, (uint32_t)motor_id, 0x7FFu, self, dm_on_frame) != 0) {
+    if (BspFdcan_subscribe(bus, (uint32_t)rx_id, 0x7FFu, self, dm_on_frame) != 0) {
         return -1;
     }
     return 0;
@@ -133,7 +145,7 @@ int DevDm_flush(DevDm_t *self) {
     vel = dm_float_to_uint(self->motor.cmd_vel, DEV_DM_V_MIN, DEV_DM_V_MAX, 12u);
     kp = dm_float_to_uint(self->motor.cmd_kp, DEV_DM_KP_MIN, DEV_DM_KP_MAX, 12u);
     kd = dm_float_to_uint(self->motor.cmd_kd, DEV_DM_KD_MIN, DEV_DM_KD_MAX, 12u);
-    torque = dm_float_to_uint(self->motor.cmd_torque, DEV_DM_T_MIN, DEV_DM_T_MAX, 12u);
+    torque = dm_float_to_uint(self->motor.cmd_torque, self->t_min, self->t_max, 12u);
 
     data[0] = (uint8_t)(pos >> 8);
     data[1] = (uint8_t)(pos & 0xFFu);
@@ -145,7 +157,7 @@ int DevDm_flush(DevDm_t *self) {
     data[7] = (uint8_t)(torque & 0xFFu);
 
     self->tx_count++;
-    result = BspFdcan_sendStd(self->bus, self->motor.motor_id, data, 8u);
+    result = BspFdcan_sendStd(self->bus, self->tx_id, data, 8u);
     if (result != 0) {
         self->tx_fail++;
     }
@@ -176,7 +188,7 @@ void DevDm_service(DevDm_t *self, uint32_t now_ms) {
         uint16_t t_int = (uint16_t)((((uint16_t)d[4] & 0x0Fu) << 8) | d[5]);
         float pos = dm_uint_to_float(p_int, DEV_DM_P_MIN, DEV_DM_P_MAX, 16u);
         float vel = dm_uint_to_float(v_int, DEV_DM_V_MIN, DEV_DM_V_MAX, 12u);
-        float torque = dm_uint_to_float(t_int, DEV_DM_T_MIN, DEV_DM_T_MAX, 12u);
+        float torque = dm_uint_to_float(t_int, self->t_min, self->t_max, 12u);
 
         if (self->seq != seq) {
             return;

@@ -17,7 +17,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE bsp)
 
 `STM32_F4` 到本目录的相对路径是 `../../bsp`。源文件里 `#include "bsp.h"`。
 
-FreeRTOS 要在 CubeMX 里打开，Interface 选 CMSIS_V2，并在 `add_subdirectory` 之前写：
+FreeRTOS 要在 CubeMX 里打开，Interface 选 CMSIS_V1（主线是 v1，v2 原件在 `back/bsp_rtos_v2.*`），并在 `add_subdirectory` 之前写：
 
 ```cmake
 set(BSP_USE_FREERTOS ON)
@@ -147,6 +147,12 @@ BspFdcan_sendStd(&can1, 0x200, data, 8);
 `BspFdcan_error(self)`  
 返回 HAL 累积错误标志。
 
+`BspFdcan_service(self)`  
+每拍（或低频）调用。读取 `HAL_FDCAN_GetProtocolStatus`，发现 BusOff 时置 `recover_needed` 并计 `busoff_count`，随后调用 `BspFdcan_recover`；恢复失败的退避计数保存在 `recover_wait`。
+
+`BspFdcan_recover(self)`  
+总线关闭恢复：`HAL_FDCAN_Stop` → `HAL_FDCAN_Start` → 重新激活已打开的接收中断。成功清 `recover_needed`、`recover_count++`；失败 `recover_fail++` 并返回 `-1`。可观测字段：`running`、`recover_needed`、`recover_wait`、`busoff_count`、`recover_count`、`recover_fail`。
+
 `BspFdcan_onRxFifo0(hfdcan)`  
 在 `HAL_FDCAN_RxFifo0Callback` 里调用。只处理 CubeMX 把接收 FIFO 配在 FIFO0 的那一路。
 
@@ -183,7 +189,10 @@ BspUart_send(&uart1, bytes, len);
 在 `HAL_UART_TxCpltCallback` 里调用。还有数据就继续 DMA。
 
 `BspUart_onError(huart)`  
-在 `HAL_UART_ErrorCallback` 里调用。丢掉半包，重新启动接收。
+在 `HAL_UART_ErrorCallback` 里调用。丢掉半包，重新启动接收；错误计入 `error_count` / `rx_dropped`。
+
+`BspUart_service(self)`  
+每拍（或低频）调用。若接收未处于武装状态（`rx_armed == 0`），重新启动 DMA 接收；`RxState` 不是 READY 时先 `HAL_UART_AbortReceive` 再重开，失败计数 `abort_fail` / `arm_fail`。
 
 最多登记 `BSP_UART_MAX`（6）路。每次 DMA 发送最多 `BSP_UART_DMA_CHUNK`（128）字节，更长的数据会分几次发完。
 
@@ -222,6 +231,9 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
 ```
 
 `Usart_init` 返回 `0` 成功。`Usart_send` 返回 `HAL_StatusTypeDef`。回调执行期间缓冲有效，返回后会被下一帧覆盖。
+
+`Usart_service(self)`  
+每拍（或低频）调用，接收未武装（`rx_armed == 0`）时重新 `HAL_UART_Receive_DMA`，`RxState` 非 READY 时先 `HAL_UART_AbortReceive`。`arm_fail` / `abort_fail` / `rx_dropped` / `error_count` 计数在对象里。
 
 ## GPIO
 
@@ -270,6 +282,30 @@ BspPwm_setDuty(&pwm, 0.5f);
 `BspPwm_setDuty(self, duty)`  
 `duty` 是 `0` 到 `1`，不是 `0` 到 `100`。超出范围会被夹住。
 
+## DMA 缓冲区与 D-Cache
+
+头文件 `bsp_dma.h`。H7 的 FDCAN、UART DMA 等缓冲区不要放 DTCM（DMA 访问不到），放 `.dma_buffer` 段（RAM_D1/RAM_D2）：
+
+```c
+static uint8_t rx[512] BSP_DMA_SECTION;   /* H7 有 DCache 时自动 section(".dma_buffer") + 32 字节对齐 */
+```
+
+有 `__DCACHE_PRESENT` 的系列：DMA 发货前 `BspDma_clean(buf, len)`，DMA 收货后 `BspDma_invalidate(buf, len)`；无 Cache 系列是空操作。工程链接脚本要有 `.dma_buffer` 段。
+
+## USB CDC 传输薄层
+
+头文件 `bsp_usb_cdc.h`。不依赖 USB 中间件，只管一个 64 字节发送缓冲的忙碌状态和计数：
+
+```c
+static BspUsbCdc_t cdc;
+BspUsbCdc_init(&cdc, usb_tx_cb, &huart_ctx);       /* usb_tx_cb 里调 CDC_Transmit_HS */
+BspUsbCdc_bindRx(&cdc, on_usb_rx, &dev);           /* USB 接收回调里调 BspUsbCdc_onRx */
+BspUsbCdc_send(&cdc, frame, 21);
+/* CDCSendCplt 回调里调 BspUsbCdc_onTxCplt(&cdc) */
+```
+
+`BspUsbCdc_send` 在上一帧未完成时返回 `-2`（不排队），超过 64 字节返回 `-1`。字段 `tx_count` / `tx_fail` / `tx_busy_count` / `rx_count` 用于观测。
+
 ## 时间
 
 头文件 `bsp_time.h`。用内核 DWT 周期计数器，不占用定时器。`SystemClock_Config()` 之后调用一次 `BspDwt_init()`。计数频率是 HCLK。
@@ -293,7 +329,7 @@ BspPwm_setDuty(&pwm, 0.5f);
 
 头文件 `bsp_i2c.h`。CubeMX 打开 I2C 之后这些函数才会存在。阻塞读写，放在初始化里，不要在中断里调用。
 
-`addr_7bit` 是 7 位地址，函数内部左移 1 位。`BSP_I2C_REG_8BIT` 是 8 位寄存器地址。`BSP_I2C_REG_16BIT` 的值是 `0x10`，不是 `2`。
+`addr_7bit` 是 7 位地址，函数内部左移 1 位。`BSP_I2C_REG_8BIT` 是 8 位寄存器地址，`BSP_I2C_REG_16BIT` 是 BSP 自己的枚举；源码按当前 HAL 系列映射（F1 的 16 位宏是 `0x10`，H7 的是 `2`）。
 
 ```c
 BspI2c_t i2c;

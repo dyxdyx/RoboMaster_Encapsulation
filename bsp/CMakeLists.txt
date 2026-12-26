@@ -19,6 +19,7 @@ add_library(bsp STATIC
     Src/bsp_spi.c
     Src/bsp_pwm.c
     Src/bsp_ws2812.c
+    Src/bsp_usb_cdc.c
     Src/bsp_time.c
 )
 

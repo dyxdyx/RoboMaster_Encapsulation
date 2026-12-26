@@ -20,6 +20,11 @@ typedef struct {
     uint8_t *rx_buf[2];          /* 乒乓的两半。init 从你提供的数组里切开。 */
     uint16_t rx_half;            /* 每一半的长度，也就是单帧最大字节数。 */
     uint8_t rx_index;            /* 当前 DMA 正在写入的那一半，0 或 1。 */
+    volatile uint8_t rx_armed;   /* 1 表示当前这一半的 DMA 接收已经启动。 */
+    uint32_t arm_fail;           /* 启动接收失败次数（含 RxState 非 READY 且 Abort 失败）。 */
+    uint32_t abort_fail;         /* HAL_UART_AbortReceive 失败次数。 */
+    uint32_t rx_dropped;         /* 因错误丢掉半包的次数。 */
+    uint32_t error_count;        /* HAL UART 错误回调次数。 */
     uint8_t *tx_ring;            /* 发送环形缓冲。NULL 表示这路只收不发。 */
     uint16_t tx_ring_size;       /* 环形缓冲长度。实际能存的字节是 size - 1。 */
     volatile uint16_t tx_head;   /* 写入位置。send 推进它。 */
@@ -59,6 +64,12 @@ void BspUart_onTxCplt(UART_HandleTypeDef *huart);
 
 /* 在 HAL_UART_ErrorCallback 里调用。丢掉半包，重新启动接收。 */
 void BspUart_onError(UART_HandleTypeDef *huart);
+
+/*
+ * 周期任务里调用：如果上一次 arm 失败导致接收停摆，重试启动接收。
+ * 正常情况下 rx_armed 为 1，这个函数什么都不做。不要和中断回调抢着启动接收。
+ */
+void BspUart_service(BspUart_t *self);
 
 #endif /* HAL_UART_MODULE_ENABLED */
 

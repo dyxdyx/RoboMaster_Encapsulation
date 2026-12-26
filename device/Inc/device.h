@@ -38,6 +38,7 @@ uint32_t Dev_millis(void);
 #include "device_lk.h"
 #include "device_ch040.h"
 #include "device_remote.h"
+#include "device_autoaim.h"
 #include "device_referee.h"
 #include "device_supercap.h"
 #include "device_ina226.h"

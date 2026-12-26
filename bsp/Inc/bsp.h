@@ -54,6 +54,8 @@
 #include "bsp_spi.h"   /* 软件片选的一次传输。CubeMX 打开 SPI 后才有这些函数 */
 #include "bsp_pwm.h"   /* 定时器 PWM 比较值和占空比 */
 #include "bsp_ws2812.h" /* 单线归零码灯带：PWM + DMA 搬比特 */
+#include "bsp_dma.h"   /* DMA 段宏与 D-Cache 维护 */
+#include "bsp_usb_cdc.h" /* USB CDC 虚拟串口薄传输层 */
 #include "bsp_time.h"  /* DWT 微秒延时和毫秒延时 */
 
 #ifdef BSP_USE_FREERTOS

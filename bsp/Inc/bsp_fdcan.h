@@ -41,6 +41,12 @@ typedef struct {
     uint32_t rx_it;                       /* 要打开的新消息中断。 */
     uint32_t next_filter;                 /* 下一个标准过滤器下标。 */
     uint32_t filter_count;                /* 已经装上的硬件过滤器个数。 */
+    volatile uint8_t running;             /* 1 表示已经成功启动（或恢复）过。 */
+    volatile uint8_t recover_needed;      /* 1 表示检测到 Bus-Off，等待恢复。 */
+    uint32_t recover_wait;                /* 恢复失败后的退避计数（service 调用次数）。 */
+    uint32_t busoff_count;                /* 检测到 Bus-Off 的次数。 */
+    uint32_t recover_count;               /* 恢复成功次数。 */
+    uint32_t recover_fail;                /* 恢复失败次数。 */
     BspFdcanSub_t subs[BSP_FDCAN_MAX_SUBS];
 } BspFdcan_t;
 
@@ -79,6 +85,19 @@ int BspFdcan_subscribe(BspFdcan_t *self, uint32_t std_id, uint32_t mask, void *c
  * 返回 0 成功，-1 失败。发送 FIFO 满了也是 -1。周期电流失败就等下一拍。
  */
 int BspFdcan_sendStd(BspFdcan_t *self, uint32_t std_id, const uint8_t *data, uint8_t len);
+
+/*
+ * 周期任务里调用，检查 Bus-Off 并尝试恢复。
+ * 检测到 Bus-Off 后先 Stop 再 Start，并重新打开接收中断。
+ * 恢复失败会退避 100 次 service 调用再重试。运行在任务上下文，不要放在中断里。
+ */
+void BspFdcan_service(BspFdcan_t *self);
+
+/*
+ * 立即执行一次 Bus-Off 恢复（Stop -> Start -> ActivateNotification）。
+ * 成功返回 0，失败返回 -1。失败后 recover_needed 保持为 1，交给 service 重试。
+ */
+int BspFdcan_recover(BspFdcan_t *self);
 
 /* HAL 累积的错误标志，不是这一次发送单独的结果。 */
 uint32_t BspFdcan_error(const BspFdcan_t *self);

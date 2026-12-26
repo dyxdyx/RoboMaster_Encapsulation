@@ -26,6 +26,11 @@ typedef struct {
     uint8_t *rx_buf;           /* DMA 接收缓冲。 */
     uint16_t rx_size;          /* 缓冲长度，也是一帧允许的最大字节数。 */
     volatile uint8_t tx_busy;  /* 1 表示上一帧还在发送。 */
+    volatile uint8_t rx_armed; /* 1 表示 DMA 接收已经启动。 */
+    uint32_t arm_fail;         /* 启动接收失败次数。 */
+    uint32_t abort_fail;       /* HAL_UART_AbortReceive 失败次数。 */
+    uint32_t rx_dropped;       /* 因错误丢掉半包的次数。 */
+    uint32_t error_count;      /* HAL UART 错误回调次数。 */
     UsartRxFn rx;              /* 空闲后调用。NULL 则这帧丢掉。 */
     void *context;             /* 原样传给 rx。 */
 } Usart_t;
@@ -50,6 +55,9 @@ void Usart_onTxCplt(UART_HandleTypeDef *huart);
 
 /* 在 HAL_UART_ErrorCallback 里调用。重新打开接收。 */
 void Usart_onError(UART_HandleTypeDef *huart);
+
+/* 周期任务里调用：上一次 arm 失败导致接收停摆时重试。不要和中断同时在启动接收。 */
+void Usart_service(Usart_t *self);
 
 #endif
 

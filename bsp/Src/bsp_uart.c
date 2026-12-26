@@ -52,16 +52,28 @@ static uint16_t ring_free(uint16_t head, uint16_t tail, uint16_t size) {
 static int uart_arm_rx(BspUart_t *self) {
     HAL_StatusTypeDef status;
 
-    if (self->huart->RxState != HAL_UART_STATE_READY) { /* 上一次接收还没结束，不能再启动 */
-        return 0;
+    if (self == NULL || self->huart == NULL) {
+        return -1;
+    }
+    if (self->huart->RxState != HAL_UART_STATE_READY) { /* 接收停在半截：先停掉，再重新武装 */
+        if (HAL_UART_AbortReceive(self->huart) != HAL_OK) {
+            self->abort_fail++;
+            self->arm_fail++;
+            self->rx_armed = 0u;
+            return -1;
+        }
+        self->huart->ErrorCode = HAL_UART_ERROR_NONE;
     }
 
     status = HAL_UARTEx_ReceiveToIdle_DMA(self->huart, self->rx_buf[self->rx_index], self->rx_half); /* 收到空闲或收满 self->rx_half 就回调 */
     if (status != HAL_OK) {
+        self->arm_fail++;
+        self->rx_armed = 0u;
         return -1;
     }
 
     __HAL_DMA_DISABLE_IT(self->huart->hdmarx, DMA_IT_HT); /* 关掉半传输，避免一包被切成两段 */
+    self->rx_armed = 1u;
     return 0;
 }
 
@@ -107,6 +119,11 @@ int BspUart_init(BspUart_t *self, UART_HandleTypeDef *huart,
     self->rx_buf[0] = rx_storage; /* 前一半 */
     self->rx_buf[1] = rx_storage + self->rx_half; /* 后一半 */
     self->rx_index = 0; /* DMA 先写前一半 */
+    self->rx_armed = 0u;
+    self->arm_fail = 0u;
+    self->abort_fail = 0u;
+    self->rx_dropped = 0u;
+    self->error_count = 0u;
     self->tx_ring = tx_storage; /* NULL 表示只收不发 */
     self->tx_ring_size = tx_storage == NULL ? 0u : tx_capacity;
     self->tx_head = 0; /* 写入位置 */
@@ -165,11 +182,12 @@ void BspUart_onRxEvent(UART_HandleTypeDef *huart, uint16_t size) {
     }
 
     done = self->rx_index; /* 记下刚写满或遇到空闲的那一半 */
+    self->rx_armed = 0u;
     if (size > self->rx_half) { /* 长度不超过这一半缓冲 */
         size = self->rx_half;
     }
     self->rx_index ^= 1u; /* 下一次 DMA 写另一半 */
-    (void)uart_arm_rx(self); /* 先重新武装，再把旧的一半交给用户 */
+    (void)uart_arm_rx(self); /* 先重新武装，再把旧的一半交给用户；失败时任务里的 BspUart_service 会重试 */
 
     if (size > 0 && self->rx_callback != NULL) {
         self->rx_callback(self->rx_buf[done], size, self->rx_context); /* 回调返回后这一半会被下一次接收覆盖 */
@@ -198,11 +216,23 @@ void BspUart_onError(UART_HandleTypeDef *huart) {
         return;
     }
 
+    self->error_count++;
+    self->rx_dropped++; /* 当前半包作废 */
+    self->rx_armed = 0u;
     huart->ErrorCode = HAL_UART_ERROR_NONE; /* 清掉溢出、帧错误等标志，否则下一次启动可能失败 */
     if (huart->RxState != HAL_UART_STATE_READY) { /* 接收停在半截 */
         (void)HAL_UART_AbortReceive(huart); /* 停掉 DMA，把状态拉回 READY */
     }
     (void)uart_arm_rx(self); /* 用当前这一半重新开始收，半包丢掉 */
+}
+
+void BspUart_service(BspUart_t *self) {
+    if (self == NULL || self->huart == NULL) {
+        return;
+    }
+    if (self->rx_armed == 0u) { /* 上一次 arm 失败，任务里补一次 */
+        (void)uart_arm_rx(self);
+    }
 }
 
 #endif

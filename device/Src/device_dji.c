@@ -29,11 +29,18 @@ static void dji_on_frame(const BspFdcanMsg_t *msg, void *context) {
 }
 
 int DevDji_init(DevDjiGroup_t *self, BspFdcan_t *bus, uint32_t tx_id) {
+    return DevDji_initEx(self, bus, tx_id, DEV_DJI_CURRENT_MAX_C620);
+}
+
+int DevDji_initEx(DevDjiGroup_t *self, BspFdcan_t *bus, uint32_t tx_id, float current_max) {
     if (self == NULL || bus == NULL) {
         return -1;
     }
     if (tx_id != 0x200u && tx_id != 0x1FFu) {
         return -1; /* 电调只认这两组，别的 ID 发出去也没人听 */
+    }
+    if (current_max <= 0.0f) {
+        return -1;
     }
 
     memset(self, 0, sizeof(*self));
@@ -41,6 +48,7 @@ int DevDji_init(DevDjiGroup_t *self, BspFdcan_t *bus, uint32_t tx_id) {
     self->tx_id = tx_id;
     self->rx_base = dji_rx_base(tx_id);
     self->timeout_ms = DEV_DJI_TIMEOUT_MS;
+    self->current_max = current_max;
 
     for (uint8_t i = 0; i < DEV_DJI_MOTORS; i++) {
         /* 一条订阅对应一台，ID 精确匹配，回调拿到的就是这台自己的信箱 */
@@ -72,14 +80,17 @@ void DevDji_setCurrent(DevDjiGroup_t *self, uint8_t index, float amps) {
         return;
     }
 
-    /* 20A 对应 16384。先夹安培再转换，避免 float 转 int16 时溢出成反号 */
-    if (amps > DEV_DJI_CURRENT_MAX) {
-        amps = DEV_DJI_CURRENT_MAX;
+    /* 满量程对应 16384。先夹安培再转换，避免 float 转 int16 时溢出成反号 */
+    if (self->current_max <= 0.0f) {
+        return;
     }
-    if (amps < -DEV_DJI_CURRENT_MAX) {
-        amps = -DEV_DJI_CURRENT_MAX;
+    if (amps > self->current_max) {
+        amps = self->current_max;
     }
-    raw = amps * ((float)DEV_DJI_RAW_MAX / DEV_DJI_CURRENT_MAX);
+    if (amps < -self->current_max) {
+        amps = -self->current_max;
+    }
+    raw = amps * ((float)DEV_DJI_RAW_MAX / self->current_max);
     DevDji_setRaw(self, index, (int16_t)raw);
 }
 

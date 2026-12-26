@@ -2,8 +2,11 @@
 
 #if defined(HAL_I2C_MODULE_ENABLED)
 
-_Static_assert((int)BSP_I2C_REG_8BIT == (int)I2C_MEMADD_SIZE_8BIT, "I2C 8-bit register size"); /* 枚举值必须和 HAL 的 8 位地址宏相同 */
-_Static_assert((int)BSP_I2C_REG_16BIT == (int)I2C_MEMADD_SIZE_16BIT, "I2C 16-bit register size"); /* 16 位地址宏是 0x10，不是 2 */
+/* BSP 枚举 -> 当前编译系列 HAL 的 I2C_MEMADD_SIZE 宏（F1=0x10，H7=2）。 */
+static uint16_t bsp_i2c_mem_size(BspI2cRegSize_t reg_size) {
+    return (reg_size == BSP_I2C_REG_16BIT) ? (uint16_t)I2C_MEMADD_SIZE_16BIT
+                                            : (uint16_t)I2C_MEMADD_SIZE_8BIT;
+}
 
 int BspI2c_init(BspI2c_t *self, I2C_HandleTypeDef *hi2c, uint32_t timeout_ms) {
     if (self == NULL || hi2c == NULL) {
@@ -27,8 +30,8 @@ int BspI2c_readReg(BspI2c_t *self, uint16_t addr_7bit, uint16_t reg, BspI2cRegSi
     if (self == NULL || self->hi2c == NULL || data == NULL || len == 0) {
         return -1;
     }
-    return Bsp_fromHal(HAL_I2C_Mem_Read(self->hi2c, (uint16_t)(addr_7bit << 1), reg, (uint16_t)reg_size,
-                                        data, len, self->timeout_ms)); /* 从 reg 连续读 len 字节，调用会阻塞到完成或超时 */
+    return Bsp_fromHal(HAL_I2C_Mem_Read(self->hi2c, (uint16_t)(addr_7bit << 1), reg,
+                                        bsp_i2c_mem_size(reg_size), data, len, self->timeout_ms)); /* 从 reg 连续读 len 字节，调用会阻塞到完成或超时 */
 }
 
 int BspI2c_writeReg(BspI2c_t *self, uint16_t addr_7bit, uint16_t reg, BspI2cRegSize_t reg_size,
@@ -36,8 +39,9 @@ int BspI2c_writeReg(BspI2c_t *self, uint16_t addr_7bit, uint16_t reg, BspI2cRegS
     if (self == NULL || self->hi2c == NULL || data == NULL || len == 0) {
         return -1;
     }
-    return Bsp_fromHal(HAL_I2C_Mem_Write(self->hi2c, (uint16_t)(addr_7bit << 1), reg, (uint16_t)reg_size,
-                                         (uint8_t *)data, len, self->timeout_ms)); /* HAL 的写接口要非 const 指针 */
+    return Bsp_fromHal(HAL_I2C_Mem_Write(self->hi2c, (uint16_t)(addr_7bit << 1), reg,
+                                         bsp_i2c_mem_size(reg_size), (uint8_t *)data, len,
+                                         self->timeout_ms)); /* HAL 的写接口要非 const 指针 */
 }
 
 #endif

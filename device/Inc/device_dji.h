@@ -8,7 +8,8 @@
  *
  * 硬件规则（不是我们定的，照着来）：
  *   - 一帧控制 4 台。0x200 组反馈是 0x201..0x204，0x1FF 组反馈是 0x205..0x208。
- *   - 每帧 8 字节，四路各一个 int16 大端电流原值：-16384..16384 对应 -20A..20A。
+ *   - 每帧 8 字节，四路各一个 int16 大端电流原值：-16384..16384 对应满量程电流。
+ *     满量程按电调型号：C620(M3508) 20A，C610(M2006) 10A；用 DevDji_initEx 指定。
  *   - 反馈帧 7 字节有效：角度 0..8191、转速 rpm、实际电流原值、温度。
  *
  * 用法：
@@ -26,8 +27,10 @@
 
 #define DEV_DJI_MOTORS 4          /* 一组 4 台，编号由电调固件决定 */
 #define DEV_DJI_TIMEOUT_MS 100    /* 反馈断这么久判离线 */
-#define DEV_DJI_CURRENT_MAX 20.0f /* C620 满量程电流，A */
-#define DEV_DJI_RAW_MAX 16384     /* 满量程对应的原值 */
+#define DEV_DJI_CURRENT_MAX 20.0f      /* 兼容旧名：默认按 C620 20A */
+#define DEV_DJI_CURRENT_MAX_C620 20.0f /* C620 / M3508 满量程电流，A */
+#define DEV_DJI_CURRENT_MAX_C610 10.0f /* C610 / M2006 满量程电流，A */
+#define DEV_DJI_RAW_MAX 16384          /* 满量程对应的原值 */
 
 /* 一台电机的对外状态。业务只读这些字段。 */
 typedef struct {
@@ -52,6 +55,7 @@ typedef struct {
     uint32_t tx_id;   /* 0x200 或 0x1FF */
     uint32_t rx_base; /* 0x201 或 0x205 */
     uint32_t timeout_ms;
+    float current_max; /* 满量程电流，A（C620 20 / C610 10） */
 
     DevDjiMotor_t motor[DEV_DJI_MOTORS];
     DevDjiMailbox_t mb[DEV_DJI_MOTORS]; /* 内部用，业务不要碰 */
@@ -63,8 +67,15 @@ typedef struct {
 /*
  * 登记一组 4 台，并按反馈 ID 注册订阅。
  * tx_id 只接受 0x200 和 0x1FF。句柄为空、ID 不对、订阅表满都返回 -1。
+ * 兼容入口：电流满量程按 C620 的 20A。
  */
 int DevDji_init(DevDjiGroup_t *self, BspFdcan_t *bus, uint32_t tx_id);
+
+/*
+ * 指定电流满量程。C620/M3508 传 DEV_DJI_CURRENT_MAX_C620(20A)，
+ * C610/M2006 传 DEV_DJI_CURRENT_MAX_C610(10A)。current_max 必须大于 0。
+ */
+int DevDji_initEx(DevDjiGroup_t *self, BspFdcan_t *bus, uint32_t tx_id, float current_max);
 
 /* 按安培写目标电流，内部换算成原值并夹在 ±16384。index 0..3。 */
 void DevDji_setCurrent(DevDjiGroup_t *self, uint8_t index, float amps);

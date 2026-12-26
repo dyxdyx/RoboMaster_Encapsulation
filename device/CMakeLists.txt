@@ -16,6 +16,7 @@ add_library(device STATIC
     Src/device_lk.c
     Src/device_ch040.c
     Src/device_remote.c
+    Src/device_autoaim.c
     Src/device_referee.c
     Src/device_supercap.c
     Src/device_ina226.c

@@ -6,8 +6,8 @@
 #if defined(HAL_I2C_MODULE_ENABLED)
 
 /*
- * 寄存器地址宽度。数值和 HAL 的 I2C_MEMADD_SIZE_8BIT / 16BIT 相同。
- * 16 位是 0x10，不是 2。
+ * 寄存器地址宽度。这是 BSP 自己的枚举，不直接等于 HAL 的宏：
+ * F1 的 I2C_MEMADD_SIZE_16BIT 是 0x10，H7 的是 2，源码里做映射。
  */
 typedef enum {
     BSP_I2C_REG_8BIT = 0x01,   /* 多数传感器的寄存器地址是 8 位。 */

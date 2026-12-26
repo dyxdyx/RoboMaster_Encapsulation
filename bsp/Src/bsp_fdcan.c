@@ -151,6 +151,7 @@ int BspFdcan_start(BspFdcan_t *self) {
     if (HAL_FDCAN_ActivateNotification(self->hfdcan, self->rx_it, 0) != HAL_OK) { /* 打开对应 FIFO 的新消息中断，不用发送缓冲中断 */
         return -1;
     }
+    self->running = 1u;
     return 0;
 }
 
@@ -193,6 +194,51 @@ int BspFdcan_sendStd(BspFdcan_t *self, uint32_t std_id, const uint8_t *data, uin
     header.MessageMarker = 0; /* 不用消息标记 */
 
     return Bsp_fromHal(HAL_FDCAN_AddMessageToTxFifoQ(self->hfdcan, &header, (uint8_t *)data)); /* 放进发送 FIFO */
+}
+
+int BspFdcan_recover(BspFdcan_t *self) {
+    if (self == NULL || self->hfdcan == NULL) {
+        return -1;
+    }
+
+    (void)HAL_FDCAN_Stop(self->hfdcan); /* 先停在初始化状态，清掉 Bus-Off */
+    if (HAL_FDCAN_Start(self->hfdcan) != HAL_OK) {
+        self->recover_fail++;
+        self->recover_needed = 1u;
+        return -1;
+    }
+    if (HAL_FDCAN_ActivateNotification(self->hfdcan, self->rx_it, 0) != HAL_OK) {
+        self->recover_fail++;
+        self->recover_needed = 1u;
+        return -1;
+    }
+    self->recover_needed = 0u;
+    self->running = 1u;
+    self->recover_count++;
+    return 0;
+}
+
+void BspFdcan_service(BspFdcan_t *self) {
+    FDCAN_ProtocolStatusTypeDef status;
+
+    if (self == NULL || self->hfdcan == NULL) {
+        return;
+    }
+    if (self->recover_wait > 0u) {
+        self->recover_wait--;
+        return;
+    }
+    if (HAL_FDCAN_GetProtocolStatus(self->hfdcan, &status) == HAL_OK) {
+        if (status.BusOff != 0u && self->recover_needed == 0u) {
+            self->recover_needed = 1u;
+            self->busoff_count++;
+        }
+    }
+    if (self->recover_needed != 0u) {
+        if (BspFdcan_recover(self) != 0) {
+            self->recover_wait = 100u;
+        }
+    }
 }
 
 uint32_t BspFdcan_error(const BspFdcan_t *self) {
